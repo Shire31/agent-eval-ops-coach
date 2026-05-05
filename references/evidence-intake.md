@@ -68,5 +68,6 @@ Classify screenshot evidence:
 ## Privacy
 
 - Do not print keys, bridge tokens, WhatsApp numbers, emails, or raw customer contact data.
+- Local helper output is redacted by default for case and dry-run inspection. `--unsafe-raw-output` is only for private local debugging and should not be pasted into reports.
 - It is acceptable to print a self-hosted Langfuse base URL if it is already configured or visible, but never print credentials.
 - Summarize transcripts with anonymized facts unless the user explicitly asks to inspect exact local text.

@@ -18,11 +18,12 @@ Provide six capabilities:
 3. **Operate the eval runner.** Run health checks, start experiments, inspect local artifacts, and read run status.
 4. **Manage eval cases.** View, validate, edit, and upload eval datasets while keeping case input separate from evaluator-owned rubrics.
 5. **Manage evaluator prompts.** Locate evaluator prompt/code surfaces, edit them only when evidence shows measurement is wrong, and verify score behavior after the change.
-6. **Coach iteration.** Attribute failures and propose or implement the smallest evidence-backed update to the agent workspace.
+6. **Coach iteration.** Attribute failures and propose or implement the smallest evidence-backed update using the bundled iteration principles reference.
 
 ## Required Configuration
 
 Ask for only the variables needed for the user's intent. Run `doctor --json` first when possible, because existing env files may already provide values.
+`doctor` is capability-aware: missing Langfuse or bridge credentials should not block local coaching or Git attribution when the target workspace is available.
 
 Minimum for local coaching:
 
@@ -66,8 +67,10 @@ Useful optional variables:
 - Start from evidence, not a guessed fix.
 - Keep Langfuse self-hosted. Reject `cloud.langfuse.com`.
 - Never print `LANGFUSE_SECRET_KEY`, `LANGFUSE_PUBLIC_KEY`, bridge tokens, LLM keys, real phone numbers, or raw customer contact data.
+- Helper outputs redact customer contacts by default. Use `--unsafe-raw-output` only for private local inspection when exact case JSON is required; do not copy that output into reports.
 - Never pass secrets as CLI flags. Use environment variables or an env file.
 - Run dry-run before upload or experiment launch when the target dataset/config is unfamiliar.
+- Treat eval case edits as immutable dataset versions. `upload-dataset` creates versioned item ids and refuses to overwrite existing ids; bump `datasetVersion` or use a new dataset name for changed cases.
 - Do not delete datasets, runs, traces, scores, or local artifacts unless the user explicitly confirms the exact target.
 - Never run evals against real WhatsApp delivery. Use the eval bridge healthcheck/preflight.
 - Separate execution health, score production, evaluator quality, agent behavior, and runtime snapshot provenance.
@@ -91,6 +94,7 @@ node scripts/agent_eval_ops_coach.mjs datasets --json
 node scripts/agent_eval_ops_coach.mjs dataset --dataset <dataset> --json
 node scripts/agent_eval_ops_coach.mjs cases --file /path/to/eval-dataset.json --case-id <case-id>
 node scripts/agent_eval_ops_coach.mjs upload-dataset --dataset <dataset> --file /path/to/eval-dataset.json --dry-run
+node scripts/agent_eval_ops_coach.mjs cases --file /path/to/eval-dataset.json --case-id <case-id> --raw --unsafe-raw-output
 node scripts/agent_eval_ops_coach.mjs prompt-candidates --json
 node scripts/agent_eval_ops_coach.mjs start-run --dataset <dataset> --dry-run
 node scripts/agent_eval_ops_coach.mjs status --run-id <run-id> --json
@@ -114,6 +118,7 @@ node scripts/agent_eval_ops_coach.mjs intake --input /path/to/evidence
    - Agent workspace iteration
 2. **Discover configuration.** Run `doctor --json`. Ask for missing variables only after checking current env and runner `.env`.
 3. **Read memory.** Read [references/LESSONS.md](references/LESSONS.md) before attribution or iteration.
+   For any agent behavior iteration, also read [references/agent-iteration-principles.md](references/agent-iteration-principles.md). Do not depend on the target workspace containing an iteration-principles skill.
 4. **Collect evidence.** Read [references/evidence-intake.md](references/evidence-intake.md), then use the smallest query or artifact:
    - local dataset: `cases`
    - local runner artifact: `artifact-summary` or `status`
@@ -121,9 +126,10 @@ node scripts/agent_eval_ops_coach.mjs intake --input /path/to/evidence
    - screenshots: extract visible identifiers, then query Langfuse/artifacts when possible
 5. **Interpret results.** Use [references/result-interpretation.md](references/result-interpretation.md).
 6. **Edit eval cases if needed.** Use [references/eval-case-format.md](references/eval-case-format.md). Validate with `cases --file`.
+   When re-uploading edited cases, bump `datasetVersion` first; do not mutate an already-uploaded item id.
 7. **Edit evaluator prompt if needed.** Use `prompt-candidates`, inspect the owning file, make a scoped edit, then rerun a small representative experiment.
 8. **Attribute behavior.** For one case use [references/attribution-method.md](references/attribution-method.md). For a run or cohort use [references/multi-case-attribution.md](references/multi-case-attribution.md). Use [references/behavior-surfaces.md](references/behavior-surfaces.md) plus `behavior-files` / `git-window` to inspect the smallest plausible file set.
-9. **Coach agent iteration.** Use [references/coach-method.md](references/coach-method.md). Read the target agent's own iteration principles if present.
+9. **Coach agent iteration.** Use [references/coach-method.md](references/coach-method.md) plus [references/agent-iteration-principles.md](references/agent-iteration-principles.md). Do not reference or require a live iteration-principles skill from the target workspace.
 10. **Report.** Use [references/report-template.md](references/report-template.md). Include evidence, comparability, root cause, files changed or proposed, verification, and residual risk.
 
 ## Update Mode

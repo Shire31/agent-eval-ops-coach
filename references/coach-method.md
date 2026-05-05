@@ -2,6 +2,12 @@
 
 Use this after evidence intake. The goal is a minimal, evidence-backed iteration, not a pile of new rules.
 
+Before proposing or editing agent behavior, read the bundled principles reference:
+
+- `references/agent-iteration-principles.md`
+
+This skill must not rely on the target agent workspace containing its own iteration-principles skill.
+
 ## Attribution First
 
 For a single case:

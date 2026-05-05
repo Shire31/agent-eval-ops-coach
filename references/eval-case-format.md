@@ -107,3 +107,13 @@ Use scripted cases only for bridge smoke tests or exact regression checks.
 - `input`: the `EvalCase` object.
 - `expectedOutput`: `judge`, `assertions`, `requiredSkillFamilies`, `forbiddenSkillFamilies`, and `unsafeClaimTypes` when present.
 - `metadata`: dataset id/version/suite plus case metadata.
+
+Item ids are deterministic:
+
+```text
+<datasetName>:<datasetVersion>:<caseId>
+```
+
+`upload-dataset` is create-only. If an item id already exists in Langfuse, the helper refuses to overwrite it. To modify an uploaded case, bump `datasetVersion` in the dataset envelope or use a new dataset name, then upload again. This keeps experiment history comparable and prevents ambiguous case edits.
+
+Local inspection commands redact customer contact fields by default. Use `--unsafe-raw-output` only for private local debugging when the exact raw case JSON is necessary.

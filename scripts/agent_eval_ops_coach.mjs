@@ -76,7 +76,7 @@ Commands:
   cases --file <dataset.json> [--case-id <id>]
                                         Inspect local EvalDataset or Langfuse import JSON.
   upload-dataset --dataset <name> --file <dataset.json> [--dry-run]
-                                        Create/update Langfuse dataset items from local cases.
+                                        Create immutable Langfuse dataset items from local cases.
   ensure-score-configs --file <dataset.json> [--dry-run]
                                         Create numeric score configs from judge criteria.
   prompt-candidates                     Locate likely evaluator prompt files in the runner.
@@ -96,6 +96,7 @@ Common flags:
   --runner-dir <path>                   Overrides WA_AGENT_EVAL_RUNNER_DIR.
   --workspace-dir <path>                Overrides AGENT_EVAL_WORKSPACE_DIR.
   --env-file <path>                     Defaults to <runner-dir>/.env when present.
+  --unsafe-raw-output                   Opt into raw customer data for private local inspection.
   --json                                Print compact JSON.
 `);
 }
@@ -272,16 +273,61 @@ async function doctor(runnerDir, env) {
     checks.push(check('bridge_healthcheck', bridge.status === 0, clip((bridge.stdout || bridge.stderr || '').trim(), 1200)));
   }
 
+  const capabilities = capabilitySummary(checks);
   print({
-    ok: checks.every((item) => item.ok || optionalCheck(item.name)),
+    ok: capabilities.localCoaching.ok || capabilities.gitAttribution.ok || capabilities.evalRunnerLocal.ok || capabilities.langfuseOperations.ok,
     host: hostname(),
+    availableCapabilities: Object.entries(capabilities).filter(([, value]) => value.ok).map(([name]) => name),
+    capabilities,
     checks,
     runtimeSnapshot: openclawHome ? summarizeRuntimeSnapshot(openclawHome, env.AGENT_EVAL_AGENT_ID ?? 'customer-service') : undefined,
   });
 }
 
-function optionalCheck(name) {
-  return ['openclaw_home', 'workspace_git', 'runner_git', 'runner_dist_cli', 'bridge_healthcheck', 'langfuse_health'].includes(name);
+function capabilitySummary(checks) {
+  const required = (names) => names.filter((name) => !checkOk(checks, name));
+  const optional = (names) => names.filter((name) => checkPresent(checks, name) && !checkOk(checks, name));
+  const capability = (description, requiredNames, optionalNames = []) => {
+    const missing = required(requiredNames);
+    const optionalMissing = optional(optionalNames);
+    return {
+      ok: missing.length === 0,
+      description,
+      missing,
+      optionalMissing,
+    };
+  };
+  return {
+    localCoaching: capability('Read the target agent workspace and coach from local docs/evidence.', ['skill_root', 'workspace_dir'], ['workspace_git']),
+    gitAttribution: capability('Explain behavior changes through the target agent Git history.', ['skill_root', 'workspace_dir', 'workspace_git']),
+    caseFileIntake: capability('Inspect local eval case files and screenshots or evidence exports.', ['skill_root']),
+    evalRunnerLocal: capability('Inspect local runner prompts, artifacts, and run metadata.', ['runner_dir'], ['runner_git', 'runner_dist_cli']),
+    evaluatorPromptDiscovery: capability('Locate evaluator prompt/code surfaces in the runner checkout.', ['runner_dir']),
+    langfuseOperations: capability('Inspect Langfuse datasets, runs, scores, and score configs.', ['runner_dir', 'langfuse_base_url', 'langfuse_public_key', 'langfuse_secret_key', 'langfuse_health']),
+    experimentLaunch: capability(
+      'Start experiments through the eval runner and bridge.',
+      [
+        'runner_dir',
+        'runner_dist_cli',
+        'langfuse_base_url',
+        'langfuse_public_key',
+        'langfuse_secret_key',
+        'bridge_url',
+        'bridge_token',
+        ...(checkPresent(checks, 'bridge_healthcheck') ? ['bridge_healthcheck'] : []),
+      ],
+      ['runner_git'],
+    ),
+    runtimeSnapshot: capability('Inspect OpenClaw runtime snapshot evidence.', ['openclaw_home']),
+  };
+}
+
+function checkPresent(checks, name) {
+  return checks.some((item) => item.name === name);
+}
+
+function checkOk(checks, name) {
+  return checks.some((item) => item.name === name && item.ok);
 }
 
 async function langfuseClient(runnerDir, env) {
@@ -316,7 +362,7 @@ function normalizeSelfHostedLangfuseBaseUrl(input) {
 async function listDatasets(runnerDir, env) {
   const client = await langfuseClient(runnerDir, env);
   try {
-    print(await client.api.datasets.list({ limit: Number(flags.limit ?? 50) }));
+    print(redactOutput(await client.api.datasets.list({ limit: Number(flags.limit ?? 50) })));
   } finally {
     await client.shutdown();
   }
@@ -329,15 +375,16 @@ async function getDataset(runnerDir, env, name) {
     print({
       name: dataset.name,
       description: dataset.description,
-      metadata: dataset.metadata,
+      metadata: redactOutput(dataset.metadata),
       version: dataset.version,
       itemCount: dataset.items.length,
       sampleItems: dataset.items.slice(0, Number(flags.sample ?? 3)).map((item) => ({
         id: item.id,
-        input: redactCasePreview(item.input),
-        expectedOutput: item.expectedOutput,
-        metadata: item.metadata,
+        input: redactOutput(item.input),
+        expectedOutput: redactOutput(item.expectedOutput),
+        metadata: redactOutput(item.metadata),
       })),
+      sampleItemsRedacted: !isUnsafeRawOutput(),
     });
   } finally {
     await client.shutdown();
@@ -348,7 +395,7 @@ async function datasetRuns(runnerDir, env) {
   const datasetName = requireFlag('dataset');
   const client = await langfuseClient(runnerDir, env);
   try {
-    print(await client.api.datasets.getRuns(datasetName, { limit: Number(flags.limit ?? 20) }));
+    print(redactOutput(await client.api.datasets.getRuns(datasetName, { limit: Number(flags.limit ?? 20) })));
   } finally {
     await client.shutdown();
   }
@@ -369,7 +416,7 @@ async function scores(runnerDir, env) {
       datasetRunItems: run.datasetRunItems?.length ?? 0,
       scoreCount: data.length,
       averages: averageNumericScores(data),
-      scores: data,
+      scores: redactOutput(data),
     });
   } finally {
     await client.shutdown();
@@ -382,18 +429,32 @@ async function uploadDataset(runnerDir, env) {
   const dataset = loadEvalDataset(file);
   const items = dataset.cases.map((evalCase) => datasetItemFromCase(datasetName, dataset, evalCase));
   if (flags['dry-run']) {
-    print({ dataset: datasetName, itemCount: items.length, items: items.slice(0, 3) });
+    print({
+      dataset: datasetName,
+      itemCount: items.length,
+      items: redactOutput(items.slice(0, 3)),
+      itemsRedacted: !isUnsafeRawOutput(),
+      writeMode: 'create-only-versioned',
+    });
     return;
   }
   const client = await langfuseClient(runnerDir, env);
   try {
     await ensureDataset(client, datasetName, dataset);
-    let createdOrUpdated = 0;
+    const existingIds = await existingDatasetItemIds(client, datasetName);
+    const duplicateIds = items.map((item) => item.id).filter((id) => existingIds.has(id));
+    if (duplicateIds.length) {
+      throw new Error(
+        `Refusing to overwrite ${duplicateIds.length} existing Langfuse dataset item(s): ${duplicateIds.slice(0, 5).join(', ')}${duplicateIds.length > 5 ? ', ...' : ''}. ` +
+          'This helper treats eval case edits as immutable; bump datasetVersion or use a new dataset name before re-uploading changed cases.',
+      );
+    }
+    let created = 0;
     for (const item of items) {
       await client.api.datasetItems.create(item);
-      createdOrUpdated += 1;
+      created += 1;
     }
-    print({ ok: true, dataset: datasetName, createdOrUpdated, datasetId: dataset.datasetId, datasetVersion: dataset.datasetVersion, suite: dataset.suite });
+    print({ ok: true, dataset: datasetName, created, writeMode: 'create-only-versioned', datasetId: dataset.datasetId, datasetVersion: dataset.datasetVersion, suite: dataset.suite });
   } finally {
     await client.shutdown();
   }
@@ -438,6 +499,16 @@ async function ensureDataset(client, datasetName, dataset) {
       managedBy: 'agent-eval-ops-coach',
     },
   });
+}
+
+async function existingDatasetItemIds(client, datasetName) {
+  try {
+    const dataset = await client.dataset.get(datasetName, { fetchItemsPageSize: Number(flags['page-size'] ?? 1000) });
+    return new Set((dataset.items ?? []).map((item) => item.id).filter(Boolean));
+  } catch (error) {
+    if (/not found|404/i.test(errorMessage(error))) return new Set();
+    throw error;
+  }
 }
 
 async function ensureScoreConfigs(runnerDir, env) {
@@ -585,8 +656,8 @@ function status(runnerDir) {
     executionComplete: Boolean(summary),
     caseResultsWritten: resultFiles.length,
     summary: summary ? summarizeRun(summary) : undefined,
-    langfuseExperiment: experiment,
-    logTail,
+    langfuseExperiment: redactOutput(experiment),
+    logTail: logTail ? redactTextOutput(logTail) : undefined,
   });
 }
 
@@ -642,7 +713,8 @@ function cases() {
       hasJudge: Boolean(item.judge),
       judgeCriteria: (item.judge?.criteria ?? []).map((criterion) => criterion.name).filter(Boolean),
       preview: previewCase(item),
-      raw: flags.raw ? item : undefined,
+      raw: flags.raw ? redactOutput(item) : undefined,
+      rawRedacted: flags.raw ? !isUnsafeRawOutput() : undefined,
     })),
   });
 }
@@ -914,7 +986,7 @@ function jsonIntake(input) {
         index,
         id: item.caseId ?? item.id ?? item.name,
         status: item.status ?? item.verdict ?? item.result ?? item.ok,
-        preview: clip(JSON.stringify(item.output ?? item.observed ?? item.transcript ?? item.response ?? item), 240),
+        preview: clip(redactTextOutput(JSON.stringify(item.output ?? item.observed ?? item.transcript ?? item.response ?? item)), 240),
       })),
     });
   }
@@ -925,11 +997,11 @@ function markdownIntake(input) {
   const text = readFileSync(input, 'utf8');
   const lines = text.split(/\r?\n/);
   const headings = lines
-    .map((line, index) => ({ line: index + 1, text: line.trim() }))
+    .map((line, index) => ({ line: index + 1, text: redactTextOutput(line.trim()) }))
     .filter((item) => /^#{1,4}\s+/.test(item.text))
     .slice(0, 80);
   const signals = lines
-    .map((line, index) => ({ line: index + 1, text: line.trim() }))
+    .map((line, index) => ({ line: index + 1, text: redactTextOutput(line.trim()) }))
     .filter((item) => /(fail|failed|failure|pass|passed|regression|degrad|timeout|non.?comparable|gate|score|human|reply|handoff|wait|Langfuse|experiment)/i.test(item.text))
     .slice(0, 120);
   return print({
@@ -1062,26 +1134,47 @@ function previewCase(item) {
     item.simulation?.historicalTranscript?.[0]?.text ??
     item.name ??
     '';
-  return clip(String(source), 240);
+  return clip(redactTextOutput(String(source)), 240);
 }
 
-function redactCasePreview(value) {
-  if (typeof value === 'string') return clip(value, 500);
-  if (!value || typeof value !== 'object') return value;
-  const cloned = JSON.parse(JSON.stringify(value));
-  redactObject(cloned);
-  return cloned;
+function redactOutput(value) {
+  return redactValue(value, { allowCustomerData: isUnsafeRawOutput() });
 }
 
-function redactObject(value) {
-  if (!value || typeof value !== 'object') return;
-  for (const [key, child] of Object.entries(value)) {
-    if (/phone|e164|email|token|secret|key/i.test(key)) {
-      value[key] = '[redacted]';
-    } else if (typeof child === 'object') {
-      redactObject(child);
-    }
+function isUnsafeRawOutput() {
+  return Boolean(flags['unsafe-raw-output'] || flags['unsafe-raw']);
+}
+
+function redactTextOutput(value) {
+  return isUnsafeRawOutput() ? value : redactSensitiveString(value);
+}
+
+function redactValue(value, options, key = '') {
+  if (value === null || value === undefined) return value;
+  if (isSecretKey(key)) return '[redacted]';
+  if (!options.allowCustomerData && isCustomerContactKey(key)) return '[redacted]';
+  if (typeof value === 'string') return options.allowCustomerData ? value : redactSensitiveString(value);
+  if (Array.isArray(value)) return value.map((item) => redactValue(item, options));
+  if (typeof value !== 'object') return value;
+  const out = {};
+  for (const [childKey, child] of Object.entries(value)) {
+    out[childKey] = redactValue(child, options, childKey);
   }
+  return out;
+}
+
+function isSecretKey(key) {
+  return /token|secret|password|credential|authorization|cookie|api[_-]?key/i.test(key);
+}
+
+function isCustomerContactKey(key) {
+  return /phone|e164|email|contact|customerName|customerE164|customerPhone|waAccountId/i.test(key);
+}
+
+function redactSensitiveString(value) {
+  return value
+    .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, '[redacted-email]')
+    .replace(/\+\d[\d\s().-]{6,}\d/g, '[redacted-phone]');
 }
 
 function readJsonIfExists(path) {
