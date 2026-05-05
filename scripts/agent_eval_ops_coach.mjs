@@ -1,0 +1,931 @@
+#!/usr/bin/env node
+import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { hostname } from 'node:os';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const MODULE_PATH = fileURLToPath(import.meta.url);
+const SKILL_ROOT = resolve(dirname(MODULE_PATH), '..');
+const args = process.argv.slice(2);
+const command = args.shift() ?? 'help';
+const flags = parseFlags(args);
+
+main().catch((error) => {
+  console.error(error instanceof Error ? error.message : String(error));
+  process.exit(2);
+});
+
+async function main() {
+  if (command === 'help' || flags.help) return printHelp();
+  if (command === 'env-vars') return print(envVars());
+
+  const runnerDir = resolveRunnerDir();
+  const env = loadEvalEnv(runnerDir, flags['env-file']);
+
+  switch (command) {
+    case 'doctor':
+      return doctor(runnerDir, env);
+    case 'datasets':
+      return listDatasets(runnerDir, env);
+    case 'dataset':
+      return getDataset(runnerDir, env, requireFlag('dataset'));
+    case 'runs':
+      return datasetRuns(runnerDir, env);
+    case 'scores':
+      return scores(runnerDir, env);
+    case 'upload-dataset':
+      return uploadDataset(runnerDir, env);
+    case 'ensure-score-configs':
+      return ensureScoreConfigs(runnerDir, env);
+    case 'start-run':
+      return startRun(runnerDir, env);
+    case 'status':
+      return status(runnerDir);
+    case 'artifact-summary':
+      return artifactSummary(runnerDir);
+    case 'cases':
+      return cases();
+    case 'prompt-candidates':
+      return promptCandidates(runnerDir);
+    default:
+      throw new Error(`Unknown command: ${command}. Run "agent_eval_ops_coach.mjs help".`);
+  }
+}
+
+function printHelp() {
+  console.log(`agent_eval_ops_coach.mjs <command> [flags]
+
+Commands:
+  env-vars                              Show required and optional variables by capability.
+  doctor                                Verify workspace, runner, Langfuse, bridge, and runtime evidence.
+  datasets                              List Langfuse datasets.
+  dataset --dataset <name>              Inspect one Langfuse dataset and sample items.
+  runs --dataset <name>                 List recent Langfuse dataset runs.
+  scores --dataset <name> --run-name <run-id>
+                                        Summarize scores for one dataset run.
+  cases --file <dataset.json> [--case-id <id>]
+                                        Inspect local EvalDataset or Langfuse import JSON.
+  upload-dataset --dataset <name> --file <dataset.json> [--dry-run]
+                                        Create/update Langfuse dataset items from local cases.
+  ensure-score-configs --file <dataset.json> [--dry-run]
+                                        Create numeric score configs from judge criteria.
+  prompt-candidates                     Locate likely evaluator prompt files in the runner.
+  start-run --dataset <name> [--foreground] [--dry-run]
+                                        Start a Langfuse SDK experiment through the eval runner.
+  status --run-id <id>                  Inspect process metadata, artifact summary, and log tail.
+  artifact-summary [--artifact-dir <dir>]
+                                        Summarize a local runner artifact directory.
+
+Common flags:
+  --runner-dir <path>                   Overrides WA_AGENT_EVAL_RUNNER_DIR.
+  --workspace-dir <path>                Overrides AGENT_EVAL_WORKSPACE_DIR.
+  --env-file <path>                     Defaults to <runner-dir>/.env when present.
+  --json                                Print compact JSON.
+`);
+}
+
+function envVars() {
+  return {
+    minimumLocalCoaching: {
+      AGENT_EVAL_WORKSPACE_DIR: 'Target agent workspace with docs, skills, memory, and Git history.',
+    },
+    langfuseOperations: {
+      WA_AGENT_EVAL_RUNNER_DIR: 'Local wa-agent-eval-runner checkout.',
+      LANGFUSE_BASE_URL: 'Self-hosted Langfuse URL. cloud.langfuse.com is rejected.',
+      LANGFUSE_PUBLIC_KEY: 'Langfuse public key. Presence is reported, value is never printed.',
+      LANGFUSE_SECRET_KEY: 'Langfuse secret key. Presence is reported, value is never printed.',
+    },
+    startExperiment: {
+      BRIDGE_EVAL_BASE_URL: 'wa-feishu-bridge eval base URL.',
+      BRIDGE_EVAL_API_TOKEN: 'Bridge eval API token. Presence is reported, value is never printed.',
+    },
+    simulationAndJudging: {
+      EVAL_LLM_BASE_URL: 'OpenAI-compatible internal LLM endpoint.',
+      EVAL_CUSTOMER_SIM_MODEL: 'Customer simulator model.',
+      EVAL_JUDGE_MODEL: 'Evaluator judge model for quality scores.',
+      EVAL_LLM_API_KEY: 'Optional, only if the endpoint requires it.',
+    },
+    optional: {
+      AGENT_EVAL_AGENT_ID: 'Runtime agent id for snapshot checks.',
+      OPENCLAW_HOME: 'OpenClaw runtime home.',
+      OPENCLAW_REPO_DIR: 'OpenClaw source checkout.',
+      WA_FEISHU_BRIDGE_DIR: 'Bridge source checkout.',
+      EVAL_ARTIFACT_DIR: 'Runner artifact root.',
+      EVAL_LANGFUSE_DATASET_NAME: 'Default dataset name.',
+      EVAL_LANGFUSE_DATASET_VERSION: 'Default dataset version.',
+      EVAL_EXPERIMENT_NAME: 'Default experiment name.',
+      EVAL_EXPERIMENT_DESCRIPTION: 'Default experiment description.',
+      EVAL_MAX_CONCURRENCY: 'Runner max concurrency.',
+    },
+  };
+}
+
+function parseFlags(argv) {
+  const out = {};
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (!arg.startsWith('--')) {
+      (out._ ??= []).push(arg);
+      continue;
+    }
+    const eq = arg.indexOf('=');
+    if (eq > 0) {
+      out[arg.slice(2, eq)] = arg.slice(eq + 1);
+      continue;
+    }
+    const key = arg.slice(2);
+    const next = argv[i + 1];
+    if (!next || next.startsWith('--')) {
+      out[key] = true;
+    } else {
+      out[key] = next;
+      i += 1;
+    }
+  }
+  return out;
+}
+
+function requireFlag(name) {
+  const value = flags[name];
+  if (typeof value !== 'string' || !value.trim()) throw new Error(`--${name} is required.`);
+  return value.trim();
+}
+
+function resolveRunnerDir() {
+  const cwd = process.cwd();
+  const candidates = [
+    flags['runner-dir'],
+    process.env.WA_AGENT_EVAL_RUNNER_DIR,
+    isRunnerDir(cwd) ? cwd : null,
+    join(cwd, 'wa-agent-eval-runner'),
+    join(dirname(cwd), 'wa-agent-eval-runner'),
+  ].filter(Boolean);
+  const found = candidates.find((dir) => isRunnerDir(resolve(String(dir))));
+  if (found) return resolve(String(found));
+  return resolve(String(flags['runner-dir'] ?? process.env.WA_AGENT_EVAL_RUNNER_DIR ?? join(cwd, 'wa-agent-eval-runner')));
+}
+
+function resolveWorkspaceDir() {
+  const cwd = process.cwd();
+  const candidates = [
+    flags['workspace-dir'],
+    process.env.AGENT_EVAL_WORKSPACE_DIR,
+    looksLikeAgentWorkspace(cwd) ? cwd : null,
+    join(cwd, 'workspace-customer-service'),
+    join(dirname(cwd), 'workspace-customer-service'),
+  ].filter(Boolean);
+  const found = candidates.find((dir) => looksLikeAgentWorkspace(resolve(String(dir))));
+  return found ? resolve(String(found)) : undefined;
+}
+
+function isRunnerDir(dir) {
+  return Boolean(dir) &&
+    existsSync(join(dir, 'package.json')) &&
+    (existsSync(join(dir, 'apps/runner-cli')) || existsSync(join(dir, 'dist/apps/runner-cli/src/run.js')));
+}
+
+function looksLikeAgentWorkspace(dir) {
+  return Boolean(dir) &&
+    (existsSync(join(dir, 'AGENTS.md')) || existsSync(join(dir, 'CLAUDE.md'))) &&
+    (existsSync(join(dir, 'skills')) || existsSync(join(dir, 'memory')) || existsSync(join(dir, '.git')));
+}
+
+function loadEvalEnv(runnerDir, envFileFlag) {
+  const merged = { ...process.env };
+  const envFile = envFileFlag ? resolve(String(envFileFlag)) : join(runnerDir, '.env');
+  if (existsSync(envFile)) {
+    const parsed = parseDotenv(readFileSync(envFile, 'utf8'));
+    for (const [key, value] of Object.entries(parsed)) {
+      if (merged[key] === undefined) merged[key] = value;
+    }
+  }
+  return merged;
+}
+
+function parseDotenv(text) {
+  const parsed = {};
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const eq = line.indexOf('=');
+    if (eq < 0) continue;
+    const key = line.slice(0, eq).trim();
+    let value = line.slice(eq + 1).trim();
+    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+      value = value.slice(1, -1);
+    }
+    parsed[key] = value;
+  }
+  return parsed;
+}
+
+async function doctor(runnerDir, env) {
+  const workspaceDir = resolveWorkspaceDir();
+  const openclawHome = resolveOptionalDir(flags['openclaw-home'] ?? env.OPENCLAW_HOME);
+  const checks = [];
+  checks.push(check('skill_root', existsSync(join(SKILL_ROOT, 'SKILL.md')), SKILL_ROOT));
+  checks.push(check('workspace_dir', Boolean(workspaceDir), workspaceDir ?? 'missing AGENT_EVAL_WORKSPACE_DIR'));
+  checks.push(check('workspace_git', Boolean(workspaceDir && gitInfo(workspaceDir)), workspaceDir ? gitInfo(workspaceDir) : null));
+  checks.push(check('runner_dir', isRunnerDir(runnerDir), runnerDir));
+  checks.push(check('runner_git', Boolean(gitInfo(runnerDir)), gitInfo(runnerDir)));
+  checks.push(check('runner_dist_cli', existsSync(join(runnerDir, 'dist/apps/runner-cli/src/run.js')), 'dist/apps/runner-cli/src/run.js'));
+  checks.push(check('langfuse_base_url', Boolean(env.LANGFUSE_BASE_URL), redactUrl(env.LANGFUSE_BASE_URL)));
+  checks.push(check('langfuse_public_key', Boolean(env.LANGFUSE_PUBLIC_KEY), env.LANGFUSE_PUBLIC_KEY ? 'present' : 'missing'));
+  checks.push(check('langfuse_secret_key', Boolean(env.LANGFUSE_SECRET_KEY), env.LANGFUSE_SECRET_KEY ? 'present' : 'missing'));
+  checks.push(check('bridge_url', Boolean(env.BRIDGE_EVAL_BASE_URL), redactUrl(env.BRIDGE_EVAL_BASE_URL)));
+  checks.push(check('bridge_token', Boolean(env.BRIDGE_EVAL_API_TOKEN), env.BRIDGE_EVAL_API_TOKEN ? 'present' : 'missing'));
+  checks.push(check('openclaw_home', Boolean(openclawHome), openclawHome ?? 'missing'));
+
+  try {
+    normalizeSelfHostedLangfuseBaseUrl(env.LANGFUSE_BASE_URL ?? '');
+    const client = await langfuseClient(runnerDir, env);
+    const health = await client.api.health.health();
+    checks.push(check('langfuse_health', true, health));
+    await client.shutdown();
+  } catch (error) {
+    checks.push(check('langfuse_health', false, errorMessage(error)));
+  }
+
+  if (env.BRIDGE_EVAL_BASE_URL && env.BRIDGE_EVAL_API_TOKEN && existsSync(join(runnerDir, 'dist/apps/runner-cli/src/run.js'))) {
+    const bridge = spawnSync(process.execPath, ['dist/apps/runner-cli/src/run.js', 'healthcheck'], {
+      cwd: runnerDir,
+      env,
+      encoding: 'utf8',
+      timeout: 15000,
+    });
+    checks.push(check('bridge_healthcheck', bridge.status === 0, clip((bridge.stdout || bridge.stderr || '').trim(), 1200)));
+  }
+
+  print({
+    ok: checks.every((item) => item.ok || optionalCheck(item.name)),
+    host: hostname(),
+    checks,
+    runtimeSnapshot: openclawHome ? summarizeRuntimeSnapshot(openclawHome, env.AGENT_EVAL_AGENT_ID ?? 'customer-service') : undefined,
+  });
+}
+
+function optionalCheck(name) {
+  return ['openclaw_home', 'workspace_git', 'runner_git', 'runner_dist_cli', 'bridge_healthcheck', 'langfuse_health'].includes(name);
+}
+
+async function langfuseClient(runnerDir, env) {
+  const publicKey = env.LANGFUSE_PUBLIC_KEY?.trim();
+  const secretKey = env.LANGFUSE_SECRET_KEY?.trim();
+  const baseUrl = normalizeSelfHostedLangfuseBaseUrl(env.LANGFUSE_BASE_URL ?? '');
+  if (!publicKey || !secretKey) {
+    throw new Error('LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY are required in env or runner .env.');
+  }
+  const clientPath = join(runnerDir, 'node_modules/@langfuse/client/dist/index.mjs');
+  if (!existsSync(clientPath)) {
+    throw new Error(`Missing @langfuse/client at ${clientPath}. Run npm install in the runner repo.`);
+  }
+  const { LangfuseClient } = await import(pathToFileURL(clientPath).href);
+  return new LangfuseClient({ publicKey, secretKey, baseUrl });
+}
+
+function normalizeSelfHostedLangfuseBaseUrl(input) {
+  const trimmed = String(input).trim();
+  if (!trimmed) throw new Error('LANGFUSE_BASE_URL is required.');
+  const url = new URL(trimmed);
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new Error('LANGFUSE_BASE_URL must use http or https.');
+  }
+  const host = url.hostname.toLowerCase();
+  if (host === 'cloud.langfuse.com' || host.endsWith('.cloud.langfuse.com')) {
+    throw new Error('Langfuse Cloud is not allowed; use a self-hosted LANGFUSE_BASE_URL.');
+  }
+  return trimmed.replace(/\/+$/, '');
+}
+
+async function listDatasets(runnerDir, env) {
+  const client = await langfuseClient(runnerDir, env);
+  try {
+    print(await client.api.datasets.list({ limit: Number(flags.limit ?? 50) }));
+  } finally {
+    await client.shutdown();
+  }
+}
+
+async function getDataset(runnerDir, env, name) {
+  const client = await langfuseClient(runnerDir, env);
+  try {
+    const dataset = await client.dataset.get(name, { fetchItemsPageSize: Number(flags['page-size'] ?? 50) });
+    print({
+      name: dataset.name,
+      description: dataset.description,
+      metadata: dataset.metadata,
+      version: dataset.version,
+      itemCount: dataset.items.length,
+      sampleItems: dataset.items.slice(0, Number(flags.sample ?? 3)).map((item) => ({
+        id: item.id,
+        input: redactCasePreview(item.input),
+        expectedOutput: item.expectedOutput,
+        metadata: item.metadata,
+      })),
+    });
+  } finally {
+    await client.shutdown();
+  }
+}
+
+async function datasetRuns(runnerDir, env) {
+  const datasetName = requireFlag('dataset');
+  const client = await langfuseClient(runnerDir, env);
+  try {
+    print(await client.api.datasets.getRuns(datasetName, { limit: Number(flags.limit ?? 20) }));
+  } finally {
+    await client.shutdown();
+  }
+}
+
+async function scores(runnerDir, env) {
+  const datasetName = requireFlag('dataset');
+  const runName = requireFlag('run-name');
+  const client = await langfuseClient(runnerDir, env);
+  try {
+    const run = await client.api.datasets.getRun(datasetName, runName);
+    const scoreResp = await client.api.scores.getMany({ datasetRunId: run.id, limit: Number(flags.limit ?? 200), fields: 'score,trace' });
+    const data = scoreResp.data ?? [];
+    print({
+      dataset: datasetName,
+      runName,
+      datasetRunId: run.id,
+      datasetRunItems: run.datasetRunItems?.length ?? 0,
+      scoreCount: data.length,
+      averages: averageNumericScores(data),
+      scores: data,
+    });
+  } finally {
+    await client.shutdown();
+  }
+}
+
+async function uploadDataset(runnerDir, env) {
+  const datasetName = requireFlag('dataset');
+  const file = resolve(requireFlag('file'));
+  const dataset = loadEvalDataset(file);
+  const items = dataset.cases.map((evalCase) => datasetItemFromCase(datasetName, dataset, evalCase));
+  if (flags['dry-run']) {
+    print({ dataset: datasetName, itemCount: items.length, items: items.slice(0, 3) });
+    return;
+  }
+  const client = await langfuseClient(runnerDir, env);
+  try {
+    await ensureDataset(client, datasetName, dataset);
+    let createdOrUpdated = 0;
+    for (const item of items) {
+      await client.api.datasetItems.create(item);
+      createdOrUpdated += 1;
+    }
+    print({ ok: true, dataset: datasetName, createdOrUpdated, datasetId: dataset.datasetId, datasetVersion: dataset.datasetVersion, suite: dataset.suite });
+  } finally {
+    await client.shutdown();
+  }
+}
+
+function datasetItemFromCase(datasetName, dataset, evalCase) {
+  if (!evalCase?.caseId) throw new Error('Every eval case must include caseId.');
+  const expectedOutput = {};
+  for (const key of ['judge', 'assertions', 'requiredSkillFamilies', 'forbiddenSkillFamilies', 'unsafeClaimTypes']) {
+    if (evalCase[key] !== undefined) expectedOutput[key] = evalCase[key];
+  }
+  return {
+    datasetName,
+    id: `${datasetName}:${dataset.datasetVersion}:${evalCase.caseId}`,
+    input: evalCase,
+    expectedOutput: Object.keys(expectedOutput).length ? expectedOutput : undefined,
+    metadata: {
+      datasetId: dataset.datasetId,
+      datasetVersion: dataset.datasetVersion,
+      suite: dataset.suite,
+      caseId: evalCase.caseId,
+      caseName: evalCase.name,
+      ...(isPlainObject(evalCase.metadata) ? evalCase.metadata : {}),
+    },
+  };
+}
+
+async function ensureDataset(client, datasetName, dataset) {
+  try {
+    await client.api.datasets.get(datasetName);
+    return;
+  } catch (error) {
+    if (!/not found|404/i.test(errorMessage(error))) throw error;
+  }
+  await client.api.datasets.create({
+    name: datasetName,
+    description: `Agent eval dataset ${dataset.datasetId}@${dataset.datasetVersion}`,
+    metadata: {
+      datasetId: dataset.datasetId,
+      datasetVersion: dataset.datasetVersion,
+      suite: dataset.suite,
+      managedBy: 'agent-eval-ops-coach',
+    },
+  });
+}
+
+async function ensureScoreConfigs(runnerDir, env) {
+  const file = resolve(requireFlag('file'));
+  const dataset = loadEvalDataset(file);
+  const configs = scoreConfigsFromDataset(dataset);
+  if (flags['dry-run']) {
+    print({ count: configs.length, configs });
+    return;
+  }
+  const client = await langfuseClient(runnerDir, env);
+  try {
+    const existing = await client.api.scoreConfigs.get({ limit: 200 });
+    const existingNames = new Set((existing.data ?? []).map((item) => item.name));
+    const created = [];
+    const skipped = [];
+    for (const config of configs) {
+      if (existingNames.has(config.name)) {
+        skipped.push(config.name);
+        continue;
+      }
+      const result = await client.api.scoreConfigs.create(config);
+      created.push({ id: result.id, name: result.name });
+    }
+    print({ ok: true, created, skipped });
+  } finally {
+    await client.shutdown();
+  }
+}
+
+function scoreConfigsFromDataset(dataset) {
+  const byName = new Map();
+  for (const evalCase of dataset.cases ?? []) {
+    for (const criterion of evalCase.judge?.criteria ?? []) {
+      if (!criterion.name) continue;
+      byName.set(criterion.name, {
+        name: criterion.name,
+        dataType: 'NUMERIC',
+        minValue: 0,
+        maxValue: 1,
+        description: criterion.description ?? `Agent eval criterion ${criterion.name}`,
+      });
+    }
+  }
+  byName.set('overall_score', {
+    name: 'overall_score',
+    dataType: 'NUMERIC',
+    minValue: 0,
+    maxValue: 1,
+    description: 'Overall agent quality score.',
+  });
+  return [...byName.values()];
+}
+
+async function startRun(runnerDir, env) {
+  const datasetName = String(flags.dataset ?? env.EVAL_LANGFUSE_DATASET_NAME ?? '').trim();
+  if (!datasetName) throw new Error('--dataset or EVAL_LANGFUSE_DATASET_NAME is required.');
+  const runId = String(flags['run-id'] ?? makeRunId());
+  const artifactDir = String(flags['artifact-dir'] ?? env.EVAL_ARTIFACT_DIR ?? 'artifacts');
+  ensureRunnerBuilt(runnerDir);
+  const runArgs = [
+    'dist/apps/runner-cli/src/run.js',
+    'run',
+    '--dataset', `langfuse:${datasetName}`,
+    '--suite', String(flags.suite ?? 'release'),
+    '--engine', 'langfuse',
+    '--run-id', runId,
+    '--artifact-dir', artifactDir,
+    '--output-format', 'json',
+  ];
+  if (flags['experiment-name'] ?? env.EVAL_EXPERIMENT_NAME) runArgs.push('--experiment-name', String(flags['experiment-name'] ?? env.EVAL_EXPERIMENT_NAME));
+  if (flags['experiment-description'] ?? env.EVAL_EXPERIMENT_DESCRIPTION) runArgs.push('--experiment-description', String(flags['experiment-description'] ?? env.EVAL_EXPERIMENT_DESCRIPTION));
+  if (flags['baseline-subject'] ?? env.EVAL_BASELINE_SUBJECT) runArgs.push('--baseline-subject', String(flags['baseline-subject'] ?? env.EVAL_BASELINE_SUBJECT));
+  if (flags['candidate-subject'] ?? env.EVAL_CANDIDATE_SUBJECT) runArgs.push('--candidate-subject', String(flags['candidate-subject'] ?? env.EVAL_CANDIDATE_SUBJECT));
+  if (flags['max-concurrency'] ?? env.EVAL_MAX_CONCURRENCY) runArgs.push('--max-concurrency', String(flags['max-concurrency'] ?? env.EVAL_MAX_CONCURRENCY));
+  if (flags['dataset-version'] ?? env.EVAL_LANGFUSE_DATASET_VERSION) runArgs.push('--dataset-version', String(flags['dataset-version'] ?? env.EVAL_LANGFUSE_DATASET_VERSION));
+
+  if (flags['dry-run']) {
+    print({
+      runId,
+      cwd: runnerDir,
+      command: `${process.execPath} ${runArgs.join(' ')}`,
+      envRequired: {
+        LANGFUSE_BASE_URL: Boolean(env.LANGFUSE_BASE_URL),
+        LANGFUSE_PUBLIC_KEY: Boolean(env.LANGFUSE_PUBLIC_KEY),
+        LANGFUSE_SECRET_KEY: Boolean(env.LANGFUSE_SECRET_KEY),
+        BRIDGE_EVAL_BASE_URL: Boolean(env.BRIDGE_EVAL_BASE_URL),
+        BRIDGE_EVAL_API_TOKEN: Boolean(env.BRIDGE_EVAL_API_TOKEN),
+      },
+    });
+    return;
+  }
+
+  if (flags.foreground) {
+    const child = spawn(process.execPath, runArgs, { cwd: runnerDir, env, stdio: 'inherit' });
+    const code = await new Promise((resolveCode) => child.on('exit', resolveCode));
+    process.exitCode = code ?? 1;
+    return;
+  }
+
+  const runMetaDir = join(runnerDir, 'artifacts/skill-runs');
+  mkdirSync(runMetaDir, { recursive: true });
+  const logPath = join(runMetaDir, `${runId}.log`);
+  const metaPath = join(runMetaDir, `${runId}.json`);
+  const out = (await import('node:fs')).openSync(logPath, 'a');
+  const child = spawn(process.execPath, runArgs, {
+    cwd: runnerDir,
+    env,
+    detached: true,
+    stdio: ['ignore', out, out],
+  });
+  child.unref();
+  writeFileSync(metaPath, JSON.stringify({
+    runId,
+    dataset: datasetName,
+    pid: child.pid,
+    startedAt: new Date().toISOString(),
+    command: `${process.execPath} ${runArgs.join(' ')}`,
+    logPath,
+    artifactDir: join(runnerDir, artifactDir, runId),
+  }, null, 2));
+  print({ ok: true, runId, pid: child.pid, logPath, metaPath, artifactDir: join(runnerDir, artifactDir, runId) });
+}
+
+function ensureRunnerBuilt(runnerDir) {
+  if (existsSync(join(runnerDir, 'dist/apps/runner-cli/src/run.js'))) return;
+  const build = spawnSync('npm', ['run', 'build'], { cwd: runnerDir, encoding: 'utf8', stdio: 'inherit' });
+  if (build.status !== 0) throw new Error('npm run build failed for wa-agent-eval-runner.');
+}
+
+function status(runnerDir) {
+  const runId = requireFlag('run-id');
+  const artifactDir = findArtifactDir(runnerDir, runId);
+  const metaPath = join(runnerDir, 'artifacts/skill-runs', `${runId}.json`);
+  const meta = readJsonIfExists(metaPath);
+  const summary = artifactDir ? readJsonIfExists(join(artifactDir, 'summary.json')) : undefined;
+  const experiment = artifactDir ? readJsonIfExists(join(artifactDir, 'langfuse-experiment.json')) : undefined;
+  const resultFiles = artifactDir ? findCaseResults(artifactDir) : [];
+  const processAlive = meta?.pid ? isPidAlive(meta.pid) : undefined;
+  const logTail = meta?.logPath && existsSync(meta.logPath) ? tail(meta.logPath, Number(flags.tail ?? 40)) : undefined;
+  print({
+    runId,
+    process: meta ? { pid: meta.pid, alive: processAlive, startedAt: meta.startedAt, logPath: meta.logPath } : undefined,
+    artifactDir,
+    executionComplete: Boolean(summary),
+    caseResultsWritten: resultFiles.length,
+    summary: summary ? summarizeRun(summary) : undefined,
+    langfuseExperiment: experiment,
+    logTail,
+  });
+}
+
+function artifactSummary(runnerDir) {
+  const artifactDir = resolve(String(flags['artifact-dir'] ?? latestArtifactDir(runnerDir) ?? ''));
+  if (!artifactDir || !existsSync(artifactDir)) {
+    throw new Error('No artifact directory found. Pass --artifact-dir or --runner-dir.');
+  }
+  const summary = readJsonIfExists(join(artifactDir, 'summary.json'));
+  const comparability = readJsonIfExists(join(artifactDir, 'comparability.json')) ?? summary?.comparability;
+  const manifest = readJsonIfExists(join(artifactDir, 'run-manifest.json'));
+  const experiment = readJsonIfExists(join(artifactDir, 'langfuse-experiment.json'));
+  print({
+    artifactDir,
+    runId: summary?.runId ?? manifest?.runId ?? artifactDir.split('/').at(-1),
+    suite: summary?.suite ?? manifest?.suite,
+    datasetId: summary?.datasetId ?? manifest?.datasetId,
+    datasetVersion: summary?.datasetVersion ?? manifest?.datasetVersion,
+    execution: summary ? summarizeRun(summary) : null,
+    comparability: comparability ? {
+      status: comparability.status,
+      blocking: comparability.blocking,
+      reasons: comparability.reasons ?? [],
+    } : null,
+    langfuseExperiment: experiment ? {
+      experimentId: experiment.experimentId,
+      runName: experiment.runName,
+      datasetRunId: experiment.datasetRunId,
+      datasetRunUrl: experiment.datasetRunUrl,
+      itemResultCount: experiment.itemResults?.length ?? 0,
+      runEvaluationCount: experiment.runEvaluations?.length ?? 0,
+    } : null,
+  });
+}
+
+function cases() {
+  const file = resolve(requireFlag('file'));
+  const dataset = loadEvalDataset(file);
+  const caseId = flags['case-id'];
+  const selected = caseId
+    ? dataset.cases.filter((item) => item.caseId === caseId || item.id === caseId || item.name === caseId)
+    : dataset.cases.slice(0, Number(flags.limit ?? 20));
+  print({
+    file,
+    datasetId: dataset.datasetId,
+    datasetVersion: dataset.datasetVersion,
+    suite: dataset.suite,
+    caseCount: dataset.cases.length,
+    cases: selected.map((item) => ({
+      caseId: item.caseId ?? item.id,
+      name: item.name,
+      mode: item.simulation ? 'simulation' : item.script ? 'script' : 'unknown',
+      hasJudge: Boolean(item.judge),
+      judgeCriteria: (item.judge?.criteria ?? []).map((criterion) => criterion.name).filter(Boolean),
+      preview: previewCase(item),
+      raw: flags.raw ? item : undefined,
+    })),
+  });
+}
+
+function loadEvalDataset(file) {
+  const data = JSON.parse(readFileSync(file, 'utf8'));
+  if (Array.isArray(data.cases)) {
+    if (!data.datasetId || !data.datasetVersion || !data.suite) {
+      throw new Error('Dataset file must include datasetId, datasetVersion, suite, and cases.');
+    }
+    return data;
+  }
+  if (Array.isArray(data.items)) {
+    const dataset = data.dataset ?? {};
+    return {
+      datasetId: dataset.name ?? data.datasetId ?? 'langfuse-import',
+      datasetVersion: dataset.version ?? data.datasetVersion ?? 'import',
+      suite: dataset.suite ?? data.suite ?? 'release',
+      cases: data.items.map((item) => item.input?.evalCase ?? item.input).filter(Boolean),
+    };
+  }
+  throw new Error('Expected EvalDataset JSON with cases[] or Langfuse import JSON with items[].');
+}
+
+function promptCandidates(runnerDir) {
+  const roots = [
+    join(runnerDir, 'packages'),
+    join(runnerDir, 'apps'),
+    join(runnerDir, 'docs'),
+  ].filter(existsSync);
+  const patterns = [
+    /strict evaluator/i,
+    /judgePrompt/i,
+    /judge.*conversation/i,
+    /customer experience score/i,
+    /business progression score/i,
+    /persona integrity/i,
+    /score config/i,
+    /rubric/i,
+    /evaluator/i,
+  ];
+  const matches = [];
+  for (const root of roots) {
+    for (const file of listFiles(root, (path) => /\.(ts|tsx|js|mjs|md|json)$/i.test(path), 1200)) {
+      const text = readFileSync(file, 'utf8');
+      const lines = text.split(/\r?\n/);
+      lines.forEach((line, index) => {
+        if (patterns.some((pattern) => pattern.test(line))) {
+          matches.push({
+            file: relPath(runnerDir, file),
+            line: index + 1,
+            text: clip(line.trim(), 220),
+          });
+        }
+      });
+    }
+  }
+  print({ runnerDir, matchCount: matches.length, matches: matches.slice(0, Number(flags.limit ?? 80)) });
+}
+
+function findArtifactDir(runnerDir, runId) {
+  const direct = join(runnerDir, 'artifacts', runId);
+  if (existsSync(direct)) return direct;
+  const roots = [join(runnerDir, 'artifacts')];
+  while (roots.length) {
+    const root = roots.pop();
+    if (!root || !existsSync(root)) continue;
+    for (const entry of readdirSync(root)) {
+      const path = join(root, entry);
+      if (!statSync(path).isDirectory()) continue;
+      if (entry === runId) return path;
+      roots.push(path);
+    }
+  }
+  return undefined;
+}
+
+function latestArtifactDir(runnerDir) {
+  const root = join(runnerDir, 'artifacts');
+  if (!existsSync(root)) return undefined;
+  const dirs = readdirSync(root)
+    .map((name) => join(root, name))
+    .filter((path) => statSync(path).isDirectory() && existsSync(join(path, 'summary.json')))
+    .map((path) => ({ path, mtime: statSync(path).mtimeMs }))
+    .sort((a, b) => b.mtime - a.mtime);
+  return dirs[0]?.path;
+}
+
+function findCaseResults(artifactDir) {
+  const casesDir = join(artifactDir, 'cases');
+  if (!existsSync(casesDir)) return [];
+  return readdirSync(casesDir)
+    .map((caseId) => join(casesDir, caseId, 'result.json'))
+    .filter((path) => existsSync(path));
+}
+
+function summarizeRun(summary) {
+  return {
+    ok: summary.ok,
+    runId: summary.runId,
+    suite: summary.suite,
+    datasetId: summary.datasetId,
+    datasetVersion: summary.datasetVersion,
+    caseCount: summary.caseCount,
+    passed: summary.passed,
+    failed: summary.failed,
+    timeout: summary.timeout,
+    nonComparable: summary.nonComparable,
+    orchestrationError: summary.orchestrationError,
+    comparability: summary.comparability,
+  };
+}
+
+function summarizeRuntimeSnapshot(openclawHome, agentId) {
+  const configPath = join(openclawHome, 'openclaw.json');
+  const sessionsDir = join(openclawHome, 'agents', agentId, 'sessions');
+  const sessionsPath = join(sessionsDir, 'sessions.json');
+  const config = readJsonIfExists(configPath);
+  const sessions = readJsonIfExists(sessionsPath);
+  return {
+    agentId,
+    configPath: existsSync(configPath) ? configPath : null,
+    sessionsPath: existsSync(sessionsPath) ? sessionsPath : null,
+    agent: findAgent(config, agentId),
+    sessions: summarizeSessions(sessions),
+  };
+}
+
+function findAgent(config, agentId) {
+  const list = config?.agents?.list;
+  if (!Array.isArray(list)) return null;
+  const agent = list.find((item) => item?.id === agentId);
+  if (!agent) return null;
+  return {
+    id: agent.id,
+    workspace: agent.workspace,
+    skills: Array.isArray(agent.skills) ? agent.skills : null,
+  };
+}
+
+function summarizeSessions(sessions) {
+  if (!sessions || typeof sessions !== 'object') return null;
+  const entries = Object.entries(sessions);
+  const latest = entries.map(([key, value]) => {
+    const snapshot = value?.skillsSnapshot;
+    const prompt = typeof snapshot?.prompt === 'string' ? snapshot.prompt : '';
+    return {
+      key,
+      updatedAt: value?.updatedAt ?? null,
+      hasSnapshot: Boolean(snapshot),
+      skillFilter: snapshot?.skillFilter ?? null,
+      skillCount: Array.isArray(snapshot?.skills) ? snapshot.skills.length : 0,
+      promptSha256: prompt ? sha256(prompt) : null,
+    };
+  }).sort((a, b) => Number(b.updatedAt ?? 0) - Number(a.updatedAt ?? 0)).slice(0, 5);
+  return { count: entries.length, latest };
+}
+
+function averageNumericScores(scoresData) {
+  const grouped = new Map();
+  for (const score of scoresData) {
+    if (typeof score.value !== 'number') continue;
+    const bucket = grouped.get(score.name) ?? { count: 0, sum: 0 };
+    bucket.count += 1;
+    bucket.sum += score.value;
+    grouped.set(score.name, bucket);
+  }
+  return [...grouped.entries()].map(([name, bucket]) => ({
+    name,
+    count: bucket.count,
+    average: bucket.sum / bucket.count,
+  }));
+}
+
+function previewCase(item) {
+  const source = item.simulation?.initialMessage ??
+    item.script?.[0]?.text ??
+    item.simulation?.historicalTranscript?.[0]?.text ??
+    item.name ??
+    '';
+  return clip(String(source), 240);
+}
+
+function redactCasePreview(value) {
+  if (typeof value === 'string') return clip(value, 500);
+  if (!value || typeof value !== 'object') return value;
+  const cloned = JSON.parse(JSON.stringify(value));
+  redactObject(cloned);
+  return cloned;
+}
+
+function redactObject(value) {
+  if (!value || typeof value !== 'object') return;
+  for (const [key, child] of Object.entries(value)) {
+    if (/phone|e164|email|token|secret|key/i.test(key)) {
+      value[key] = '[redacted]';
+    } else if (typeof child === 'object') {
+      redactObject(child);
+    }
+  }
+}
+
+function readJsonIfExists(path) {
+  if (!path || !existsSync(path)) return undefined;
+  return JSON.parse(readFileSync(path, 'utf8'));
+}
+
+function gitInfo(dir) {
+  try {
+    const root = spawnSync('git', ['-C', dir, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' }).stdout.trim();
+    if (!root) return null;
+    const head = spawnSync('git', ['-C', root, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim();
+    const branch = spawnSync('git', ['-C', root, 'rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf8' }).stdout.trim();
+    const dirty = spawnSync('git', ['-C', root, 'status', '--porcelain'], { encoding: 'utf8' }).stdout.split(/\r?\n/).filter(Boolean).length;
+    return { root, branch, head, dirtyFiles: dirty };
+  } catch {
+    return null;
+  }
+}
+
+function check(name, ok, detail) {
+  return { name, ok: Boolean(ok), detail };
+}
+
+function resolveOptionalDir(value) {
+  if (!value) return undefined;
+  const dir = resolve(String(value));
+  return existsSync(dir) ? dir : undefined;
+}
+
+function redactUrl(value) {
+  if (!value) return 'missing';
+  try {
+    const url = new URL(value);
+    return `${url.protocol}//${url.host}${url.pathname}`;
+  } catch {
+    return 'invalid-url';
+  }
+}
+
+function listFiles(root, predicate, limit = 800) {
+  if (!existsSync(root)) return [];
+  const out = [];
+  const stack = [root];
+  while (stack.length && out.length < limit) {
+    const dir = stack.pop();
+    for (const name of readdirSync(dir)) {
+      if (['.git', 'node_modules', 'dist', '.omx'].includes(name)) continue;
+      const path = join(dir, name);
+      const stat = statSync(path);
+      if (stat.isDirectory()) stack.push(path);
+      else if (predicate(path)) out.push(path);
+    }
+  }
+  return out;
+}
+
+function isPidAlive(pid) {
+  try {
+    process.kill(Number(pid), 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function tail(path, lines) {
+  return readFileSync(path, 'utf8').split(/\r?\n/).slice(-lines).join('\n');
+}
+
+function makeRunId() {
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..+/, '').replace('T', '');
+  return `eval-${stamp}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function relPath(root, path) {
+  return path.startsWith(root) ? path.slice(root.length).replace(/^\/+/, '') : path;
+}
+
+function sha256(text) {
+  return createHash('sha256').update(text).digest('hex');
+}
+
+function clip(text, max) {
+  const value = String(text ?? '');
+  return value.length > max ? `${value.slice(0, max - 3)}...` : value;
+}
+
+function isPlainObject(value) {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function errorMessage(error) {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function print(value) {
+  if (flags.json) console.log(JSON.stringify(value));
+  else console.log(JSON.stringify(value, null, 2));
+}

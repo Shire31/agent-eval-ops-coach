@@ -1,0 +1,4 @@
+interface:
+  display_name: "Agent Eval Ops Coach"
+  short_description: "Operate Langfuse evals and coach agent iteration"
+  default_prompt: "Use $agent-eval-ops-coach to inspect the eval case, Langfuse experiment, or screenshot, then attribute the failure and propose a minimal agent iteration."

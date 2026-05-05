@@ -1,0 +1,15 @@
+{
+  "name": "agent-eval-ops-coach",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "agent-eval-ops-coach": "scripts/agent_eval_ops_coach.mjs"
+  },
+  "scripts": {
+    "help": "node scripts/agent_eval_ops_coach.mjs help",
+    "doctor": "node scripts/agent_eval_ops_coach.mjs doctor",
+    "env": "node scripts/agent_eval_ops_coach.mjs env-vars",
+    "check": "node scripts/agent_eval_ops_coach.mjs help >/dev/null && node scripts/agent_eval_ops_coach.mjs env-vars --json >/dev/null"
+  }
+}
