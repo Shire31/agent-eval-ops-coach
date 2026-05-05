@@ -64,6 +64,10 @@ node scripts/agent_eval_ops_coach.mjs prompt-candidates --json
 node scripts/agent_eval_ops_coach.mjs start-run --dataset <name> --dry-run
 node scripts/agent_eval_ops_coach.mjs status --run-id <id> --json
 node scripts/agent_eval_ops_coach.mjs scores --dataset <name> --run-name <run-id> --json
+node scripts/agent_eval_ops_coach.mjs behavior-files --json
+node scripts/agent_eval_ops_coach.mjs git-window --baseline <good-ref> --candidate <bad-ref> --paths all
+node scripts/agent_eval_ops_coach.mjs runtime-snapshot --agent-id <agent-id> --json
+node scripts/agent_eval_ops_coach.mjs intake --input /path/to/evidence
 ```
 
 Tokens and keys must come from environment variables or an env file, never CLI flags.

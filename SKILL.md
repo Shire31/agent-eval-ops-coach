@@ -96,6 +96,10 @@ node scripts/agent_eval_ops_coach.mjs start-run --dataset <dataset> --dry-run
 node scripts/agent_eval_ops_coach.mjs status --run-id <run-id> --json
 node scripts/agent_eval_ops_coach.mjs runs --dataset <dataset> --json
 node scripts/agent_eval_ops_coach.mjs scores --dataset <dataset> --run-name <run-id> --json
+node scripts/agent_eval_ops_coach.mjs behavior-files --json
+node scripts/agent_eval_ops_coach.mjs git-window --baseline <good-ref> --candidate <bad-ref> --paths all
+node scripts/agent_eval_ops_coach.mjs runtime-snapshot --agent-id <agent-id> --json
+node scripts/agent_eval_ops_coach.mjs intake --input /path/to/evidence
 ```
 
 ## Workflow
@@ -110,7 +114,7 @@ node scripts/agent_eval_ops_coach.mjs scores --dataset <dataset> --run-name <run
    - Agent workspace iteration
 2. **Discover configuration.** Run `doctor --json`. Ask for missing variables only after checking current env and runner `.env`.
 3. **Read memory.** Read [references/LESSONS.md](references/LESSONS.md) before attribution or iteration.
-4. **Collect evidence.** Use the smallest query or artifact:
+4. **Collect evidence.** Read [references/evidence-intake.md](references/evidence-intake.md), then use the smallest query or artifact:
    - local dataset: `cases`
    - local runner artifact: `artifact-summary` or `status`
    - Langfuse dataset/runs/scores: `dataset`, `runs`, `scores`
@@ -118,8 +122,9 @@ node scripts/agent_eval_ops_coach.mjs scores --dataset <dataset> --run-name <run
 5. **Interpret results.** Use [references/result-interpretation.md](references/result-interpretation.md).
 6. **Edit eval cases if needed.** Use [references/eval-case-format.md](references/eval-case-format.md). Validate with `cases --file`.
 7. **Edit evaluator prompt if needed.** Use `prompt-candidates`, inspect the owning file, make a scoped edit, then rerun a small representative experiment.
-8. **Coach agent iteration.** Use [references/coach-method.md](references/coach-method.md). Read the target agent's own iteration principles if present.
-9. **Report.** Include evidence, comparability, root cause, files changed or proposed, verification, and residual risk.
+8. **Attribute behavior.** For one case use [references/attribution-method.md](references/attribution-method.md). For a run or cohort use [references/multi-case-attribution.md](references/multi-case-attribution.md). Use [references/behavior-surfaces.md](references/behavior-surfaces.md) plus `behavior-files` / `git-window` to inspect the smallest plausible file set.
+9. **Coach agent iteration.** Use [references/coach-method.md](references/coach-method.md). Read the target agent's own iteration principles if present.
+10. **Report.** Use [references/report-template.md](references/report-template.md). Include evidence, comparability, root cause, files changed or proposed, verification, and residual risk.
 
 ## Update Mode
 

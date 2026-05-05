@@ -49,6 +49,14 @@ async function main() {
       return cases();
     case 'prompt-candidates':
       return promptCandidates(runnerDir);
+    case 'behavior-files':
+      return behaviorFilesCommand();
+    case 'git-window':
+      return gitWindow();
+    case 'runtime-snapshot':
+      return runtimeSnapshot(env);
+    case 'intake':
+      return intake(runnerDir);
     default:
       throw new Error(`Unknown command: ${command}. Run "agent_eval_ops_coach.mjs help".`);
   }
@@ -77,6 +85,12 @@ Commands:
   status --run-id <id>                  Inspect process metadata, artifact summary, and log tail.
   artifact-summary [--artifact-dir <dir>]
                                         Summarize a local runner artifact directory.
+  behavior-files [--workspace-dir <dir>] List likely agent behavior surfaces.
+  git-window [--workspace-dir <dir>] [--baseline <ref> --candidate <ref> | --since <date> --until <date>]
+                                        List behavior-surface commits in a comparison window.
+  runtime-snapshot [--agent-id <id>] [--openclaw-home <dir>]
+                                        Inspect OpenClaw session skillsSnapshot evidence.
+  intake --input <file-or-dir>          Normalize screenshots notes, eval JSON, markdown, verification packs, or artifacts.
 
 Common flags:
   --runner-dir <path>                   Overrides WA_AGENT_EVAL_RUNNER_DIR.
@@ -689,6 +703,245 @@ function promptCandidates(runnerDir) {
   print({ runnerDir, matchCount: matches.length, matches: matches.slice(0, Number(flags.limit ?? 80)) });
 }
 
+function behaviorFilesCommand() {
+  const workspaceDir = requireWorkspaceDir();
+  print({
+    workspaceDir,
+    git: gitInfo(workspaceDir),
+    files: behaviorFiles(workspaceDir),
+  });
+}
+
+function requireWorkspaceDir() {
+  const workspaceDir = resolveWorkspaceDir();
+  if (!workspaceDir) {
+    throw new Error('--workspace-dir or AGENT_EVAL_WORKSPACE_DIR must point to the target agent workspace.');
+  }
+  return workspaceDir;
+}
+
+function behaviorFiles(workspaceDir) {
+  const files = [];
+  const add = (category, rel, reason) => {
+    const path = join(workspaceDir, rel);
+    if (existsSync(path)) files.push({ category, path: rel, reason });
+  };
+
+  for (const rel of [
+    'AGENTS.md',
+    'CLAUDE.md',
+    'IDENTITY.md',
+    'SOUL.md',
+    'USER.md',
+    'README.md',
+    'TOOLS.md',
+    'DUTY-ESCALATION.md',
+    'project_iteration.md',
+  ]) {
+    add('core', rel, 'core persona, policy, routing, or operating contract');
+  }
+
+  for (const file of listFiles(workspaceDir, (path) => {
+    const rel = relPath(workspaceDir, path);
+    if (/^(skills|skill|skills-disabled)\//.test(rel)) return false;
+    return /(^|\/)(KNOWLEDGE|SOP|POLICY|LEAD|MEMORY|IDENTITY|SOUL)[^/]*\.md$/i.test(rel);
+  }, 300)) {
+    files.push({ category: 'core-reference', path: relPath(workspaceDir, file), reason: 'workspace-level knowledge, SOP, policy, or schema' });
+  }
+
+  for (const rootName of ['skills', 'skill', 'skills-disabled']) {
+    const root = join(workspaceDir, rootName);
+    for (const file of listFiles(root, (path) => path.endsWith('/SKILL.md') || path.includes('/references/') || path.endsWith('/evals.json'))) {
+      files.push({ category: rootName === 'skills-disabled' ? 'disabled-skill' : 'skill', path: relPath(workspaceDir, file), reason: 'skill contract, corrective lesson, reference, or eval surface' });
+    }
+  }
+
+  for (const rootName of ['memory', '.learnings', 'verification', 'testcases', 'evals']) {
+    const root = join(workspaceDir, rootName);
+    for (const file of listFiles(root, (path) => /\.(md|json|jsonl|yaml|yml)$/i.test(path), 300)) {
+      files.push({ category: rootName, path: relPath(workspaceDir, file), reason: 'history, verification, or eval evidence; confirm whether it is live policy before blaming it' });
+    }
+  }
+
+  return files;
+}
+
+function gitWindow() {
+  const workspaceDir = requireWorkspaceDir();
+  const mode = String(flags.paths ?? 'all');
+  const paths = gitPathArgs(workspaceDir, mode);
+  if (paths.length === 0) throw new Error(`No behavior files found for --paths ${mode}.`);
+
+  let rangeArgs = [];
+  if (flags.baseline && flags.candidate) {
+    rangeArgs = [`${flags.baseline}..${flags.candidate}`];
+  } else {
+    if (flags.since) rangeArgs.push(`--since=${flags.since}`);
+    if (flags.until) rangeArgs.push(`--until=${flags.until}`);
+    if (rangeArgs.length === 0) rangeArgs = ['--max-count=30'];
+  }
+
+  const raw = gitOutput(workspaceDir, [
+    'log',
+    '--date=iso',
+    '--format=%x1e%H%x1f%ad%x1f%an%x1f%s',
+    '--name-status',
+    ...rangeArgs,
+    '--',
+    ...paths,
+  ]);
+
+  print({
+    workspaceDir,
+    comparison: flags.baseline && flags.candidate ? { baseline: flags.baseline, candidate: flags.candidate } : { since: flags.since ?? null, until: flags.until ?? null },
+    pathMode: mode,
+    pathCount: paths.length,
+    commits: parseGitLog(raw),
+  });
+}
+
+function gitPathArgs(workspaceDir, mode) {
+  const files = behaviorFiles(workspaceDir);
+  const selected = files.filter((file) => {
+    if (mode === 'core') return file.category === 'core' || file.category === 'core-reference';
+    if (mode === 'skills') return file.category === 'skill' || file.category === 'disabled-skill';
+    if (mode === 'eval') return ['verification', 'testcases', 'evals'].includes(file.category);
+    if (mode === 'all') return true;
+    throw new Error('--paths must be core, skills, eval, or all.');
+  });
+  return selected.map((file) => file.path);
+}
+
+function parseGitLog(raw) {
+  return raw
+    .split('\x1e')
+    .map((chunk) => chunk.trim())
+    .filter(Boolean)
+    .map((chunk) => {
+      const lines = chunk.split(/\r?\n/);
+      const [sha, date, author, subject] = lines.shift().split('\x1f');
+      const files = lines
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .map((line) => {
+          const [status, ...rest] = line.split(/\s+/);
+          return { status, path: rest.join(' ') };
+        });
+      return { sha, date, author, subject, files };
+    });
+}
+
+function runtimeSnapshot(env) {
+  const agentId = String(flags['agent-id'] ?? env.AGENT_EVAL_AGENT_ID ?? 'customer-service');
+  const homes = [
+    flags['openclaw-home'],
+    env.OPENCLAW_HOME,
+    process.env.HOME ? join(process.env.HOME, '.openclaw') : null,
+  ].filter(Boolean).map((value) => resolve(String(value))).filter(existsSync);
+  print({
+    agentId,
+    inspected: homes.map((home) => summarizeRuntimeSnapshot(home, agentId)),
+    warning: homes.length === 0 ? 'No OpenClaw home found. Set OPENCLAW_HOME or pass --openclaw-home.' : undefined,
+  });
+}
+
+function intake(runnerDir) {
+  const input = resolve(requireFlag('input'));
+  if (!existsSync(input)) throw new Error('--input must point to a file or directory.');
+  const stat = statSync(input);
+  if (stat.isDirectory()) {
+    if (existsSync(join(input, 'summary.json'))) {
+      const old = flags['artifact-dir'];
+      flags['artifact-dir'] = input;
+      try {
+        return artifactSummary(runnerDir);
+      } finally {
+        if (old === undefined) delete flags['artifact-dir'];
+        else flags['artifact-dir'] = old;
+      }
+    }
+    const candidateFiles = listFiles(input, (path) => /\.(json|md|markdown|csv)$/i.test(path), 200);
+    return print({
+      input,
+      kind: 'directory',
+      candidateFiles: candidateFiles.map((file) => relPath(input, file)),
+      warning: 'Directory is not a runner artifact. Inspect candidateFiles and rerun intake on the right file.',
+    });
+  }
+  if (/\.json$/i.test(input)) return jsonIntake(input);
+  if (/\.(md|markdown)$/i.test(input)) return markdownIntake(input);
+  if (/\.csv$/i.test(input)) {
+    return print({
+      input,
+      kind: 'csv',
+      preview: readFileSync(input, 'utf8').split(/\r?\n/).slice(0, 5),
+      warning: 'CSV parsing is intentionally shallow. Convert to eval JSON or inspect with spreadsheet tooling.',
+    });
+  }
+  return print({ input, kind: 'unknown', warning: 'Unsupported file type. Use JSON, Markdown, CSV, directory, or runner artifact.' });
+}
+
+function jsonIntake(input) {
+  const data = readJsonIfExists(input);
+  if (!data) return print({ input, kind: 'json', ok: false, error: 'JSON parse failed.' });
+  if (Array.isArray(data.cases) || Array.isArray(data.items)) {
+    const dataset = loadEvalDataset(input);
+    return print({
+      input,
+      kind: Array.isArray(data.items) ? 'langfuse-import-json' : 'eval-dataset-json',
+      datasetId: dataset.datasetId,
+      datasetVersion: dataset.datasetVersion,
+      suite: dataset.suite,
+      caseCount: dataset.cases.length,
+      cases: dataset.cases.slice(0, Number(flags.limit ?? 20)).map((item) => ({
+        caseId: item.caseId ?? item.id,
+        name: item.name,
+        mode: item.simulation ? 'simulation' : item.script ? 'script' : 'unknown',
+        preview: previewCase(item),
+      })),
+    });
+  }
+  if (data.ok !== undefined && Array.isArray(data.results)) {
+    return print({ input, kind: 'runner-summary-json', summary: summarizeRun(data) });
+  }
+  const items = data.data ?? data.results;
+  if (Array.isArray(items)) {
+    return print({
+      input,
+      kind: 'result-array-json',
+      itemCount: items.length,
+      sample: items.slice(0, Number(flags.limit ?? 20)).map((item, index) => ({
+        index,
+        id: item.caseId ?? item.id ?? item.name,
+        status: item.status ?? item.verdict ?? item.result ?? item.ok,
+        preview: clip(JSON.stringify(item.output ?? item.observed ?? item.transcript ?? item.response ?? item), 240),
+      })),
+    });
+  }
+  return print({ input, kind: 'json', topLevelKeys: Object.keys(data).slice(0, 40), warning: 'Unknown JSON shape. Inspect manually before attribution.' });
+}
+
+function markdownIntake(input) {
+  const text = readFileSync(input, 'utf8');
+  const lines = text.split(/\r?\n/);
+  const headings = lines
+    .map((line, index) => ({ line: index + 1, text: line.trim() }))
+    .filter((item) => /^#{1,4}\s+/.test(item.text))
+    .slice(0, 80);
+  const signals = lines
+    .map((line, index) => ({ line: index + 1, text: line.trim() }))
+    .filter((item) => /(fail|failed|failure|pass|passed|regression|degrad|timeout|non.?comparable|gate|score|human|reply|handoff|wait|Langfuse|experiment)/i.test(item.text))
+    .slice(0, 120);
+  return print({
+    input,
+    kind: 'markdown',
+    lineCount: lines.length,
+    headings,
+    signals,
+    warning: signals.length === 0 ? 'No obvious eval/regression signals found; inspect manually.' : undefined,
+  });
+}
+
 function findArtifactDir(runnerDir, runId) {
   const direct = join(runnerDir, 'artifacts', runId);
   if (existsSync(direct)) return direct;
@@ -838,15 +1091,23 @@ function readJsonIfExists(path) {
 
 function gitInfo(dir) {
   try {
-    const root = spawnSync('git', ['-C', dir, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' }).stdout.trim();
+    const root = gitOutput(dir, ['rev-parse', '--show-toplevel']).trim();
     if (!root) return null;
-    const head = spawnSync('git', ['-C', root, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim();
-    const branch = spawnSync('git', ['-C', root, 'rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf8' }).stdout.trim();
-    const dirty = spawnSync('git', ['-C', root, 'status', '--porcelain'], { encoding: 'utf8' }).stdout.split(/\r?\n/).filter(Boolean).length;
+    const head = gitOutput(root, ['rev-parse', 'HEAD']).trim();
+    const branch = gitOutput(root, ['rev-parse', '--abbrev-ref', 'HEAD']).trim();
+    const dirty = gitOutput(root, ['status', '--porcelain']).split(/\r?\n/).filter(Boolean).length;
     return { root, branch, head, dirtyFiles: dirty };
   } catch {
     return null;
   }
+}
+
+function gitOutput(dir, args) {
+  const result = spawnSync('git', ['-C', dir, ...args], { encoding: 'utf8' });
+  if (result.status !== 0) {
+    throw new Error((result.stderr || result.stdout || `git ${args.join(' ')} failed`).trim());
+  }
+  return result.stdout;
 }
 
 function check(name, ok, detail) {
